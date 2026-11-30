@@ -1,0 +1,2 @@
+- Build and make APK for dm app
+- Build and make APK for tad app (change crimson crown description)
