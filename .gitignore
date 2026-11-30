@@ -1,0 +1,21 @@
+# ── Node / Vite (web side) ─────────────────────
+node_modules/
+dist/
+.vite/
+*.log
+.env
+.env.*.local
+
+# ── Android / Gradle (native side) ────────────
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# ── OS & Editor (optional but recommended) ─────
+.DS_Store
+.idea/
+.vscode/
