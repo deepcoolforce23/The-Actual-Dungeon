@@ -159,15 +159,18 @@ const DEFAULT_STATE = {
   charClass: 'Fighter', level: 1, hp: 100, ep: 0,
   head: 'None', body: 'None', shield: 'None', weapon: 'Unarmed',
   accessory: 'None',
-  learnedSpells: [] as any[], learnedSkills: [] as any[], 
+  learnedSpells: [] as any[], learnedSkills: [] as any[],
   inventory: [] as any[], effects: [] as string[], notes: "",
   infectedEndTime: 0,
   activeCurse: null as string | null,
   learnedRecipes: ['torch', 'wooden_shield'] as string[],
+  potionMixerUnlocked: false,
+  discoveredMixes: [] as string[],
   customMods: [] as any[],
   customItems: [] as any[],
   customEquips: [] as any[],
   weaponEnchantments: {} as { [weaponName: string]: { unlocked: boolean; enchantment?: string } },
+  armorEnchantments: {} as { [itemName: string]: { unlocked: boolean; enchantment?: string; slot?: 'head' | 'body' | 'shield' } },
   customSkills: [] as any[],
   permanentEffects: [] as string[],
   blackBookResult: null as 'insanity' | 'darkFate' | null,
@@ -364,10 +367,26 @@ const ALL_CRAFTING_RECIPES = [
   { key: 'book', name: 'Book', category: 'material', note: 'Compilation of all pages.', isSimple: true, ingredients: [{ key: 'paper', name: 'Paper', qty: 5 }] },
 ];
 
+// Recipes that never require a puzzle (anyone can instant-craft these).
+const ALWAYS_INSTANT_CRAFT_KEYS = ['torch', 'wooden_shield'];
+
+// "Alchemia" recipes — Mages get the same instant-craft treatment Artificers enjoy.
+const ALCHEMIA_RECIPE_KEYS = [
+  'ether', 'healing_potion', 'combustive_vial', 'poison_vial',
+  'smoke_pot', 'very_potent_healing_potion', 'cure_all',
+];
+
 const ENCHANTMENTS = [
   { key: 'blazing', name: 'Blazing', desc: 'Attacks can deal Burn II for d4 turns.' },
   { key: 'bludgeoning', name: 'Bludgeoning', desc: 'Only for Blunt weapons. Coinflip to Paralyze enemies for 2 turns.' },
   { key: 'cleaving', name: 'Cleaving', desc: '+10 damage to Blades. Cause Bleeding for 2 turns on regular attack.' },
+];
+
+const ARMOR_ENCHANTMENTS = [
+  { key: 'otherworldly_resistance', name: 'Otherworldly Resistance', slots: ['head', 'body', 'shield'], desc: 'Defense from this piece of armor applies to Magic attacks.' },
+  { key: 'wings_swiftness', name: 'Wings of Swiftness', slots: ['head'], desc: '+3 Speed. Gain the ability to fly, for a short amount of time.' },
+  { key: 'karma', name: 'Karma', slots: ['head', 'body', 'shield'], desc: 'Attackers take half the damage they dealt to you. If the damage they dealt to you is the most damage they can deal or is critical, they become Paralyzed for 1 turn.' },
+  { key: 'toughness', name: 'Toughness', slots: ['head', 'body', 'shield'], desc: '+5 defense, armor piece is unable to be broken.' },
 ];
 
 const ENCHANTMENT_UNLOCK_KEYS = ['shimmering_sandpaper', 'vessel_soul'];
@@ -620,6 +639,7 @@ export default function App() {
       if (!parsed.customMods) parsed.customMods = [];
       if (!parsed.customItems) parsed.customItems = [];
       if (!parsed.customEquips) parsed.customEquips = [];
+      if (!parsed.armorEnchantments) parsed.armorEnchantments = {};
       if (!parsed.customSkills) parsed.customSkills = [];
       if (!parsed.permanentEffects) parsed.permanentEffects = [];
       if (parsed.blackBookResult === undefined) parsed.blackBookResult = null;
@@ -780,7 +800,14 @@ export default function App() {
   else if (state.activeCurse === 'Closed Mind') maxSpellSlots = 1;
   else maxSpellSlots = 3;
 
-  const totalDef = Math.max(0, (hData.bonus || 0) + (bData.bonus || 0) + (sData.bonus || 0) + getMod('def') + (hasWishesProtection ? 1 : 0));
+  const aeStats = state.armorEnchantments || {};
+  const toughnessCount = (['head', 'body', 'shield'] as const).filter(slot => {
+    const name = (state as any)[slot];
+    return name && name !== 'None' && aeStats[name]?.enchantment === 'toughness';
+  }).length;
+  const wingsEquipped = state.head && state.head !== 'None' && aeStats[state.head]?.enchantment === 'wings_swiftness';
+
+  const totalDef = Math.max(0, (hData.bonus || 0) + (bData.bonus || 0) + (sData.bonus || 0) + getMod('def') + (hasWishesProtection ? 1 : 0) + toughnessCount * 5);
   let totalCrit = (hData.attack || 0) + (bData.attack || 0) + (sData.attack || 0) + (wData.attack || 0) + getMod('crit');
   if (state.accessory === 'Lucky Charm') totalCrit += 1;
   if (state.accessory === 'Vessel of Anxiety') totalCrit += 2;
@@ -790,7 +817,7 @@ export default function App() {
     if (hData.speed < 0) armorSpeed += hData.speed;
     if (bData.speed < 0) armorSpeed += bData.speed;
   }
-  const totalSpd = armorSpeed + (wData.speed || 0) + getMod('spd');
+  const totalSpd = armorSpeed + (wData.speed || 0) + getMod('spd') + (wingsEquipped ? 3 : 0);
 
   const epDebuffs = state.ep >= 70 ? { dmg: -16, agi: -7 } :
                     state.ep >= 50 ? { dmg: -12, agi: -5 } :
@@ -979,14 +1006,57 @@ export default function App() {
     }
 
     if (ENCHANTMENT_UNLOCK_KEYS.includes(key)) {
-      if (!state.weapon || state.weapon === 'Unarmed') { setLastRoll(`Equip a weapon first before using ${item.name}.`); return; }
-      const existing = state.weaponEnchantments[state.weapon];
-      if (existing?.unlocked) { setLastRoll(`${state.weapon} is already prepared for enchantment. ${item.name} not consumed.`); return; }
+      const ae = state.armorEnchantments || {};
+      const candidates: { slot: 'weapon' | 'head' | 'body' | 'shield'; name: string }[] = [];
+
+      if (state.weapon && state.weapon !== 'Unarmed' && !state.weaponEnchantments[state.weapon]?.unlocked) {
+        candidates.push({ slot: 'weapon', name: state.weapon });
+      }
+      if (state.head && state.head !== 'None' && !ae[state.head]?.unlocked) {
+        candidates.push({ slot: 'head', name: state.head });
+      }
+      if (state.body && state.body !== 'None' && !ae[state.body]?.unlocked) {
+        candidates.push({ slot: 'body', name: state.body });
+      }
+      if (state.shield && state.shield !== 'None' && !ae[state.shield]?.unlocked) {
+        candidates.push({ slot: 'shield', name: state.shield });
+      }
+
+      if (candidates.length === 0) {
+        const anyEquipped = (state.weapon && state.weapon !== 'Unarmed')
+          || state.head !== 'None' || state.body !== 'None' || state.shield !== 'None';
+        setLastRoll(anyEquipped
+          ? `All equipped items are already prepared for enchantment. ${item.name} not consumed.`
+          : `Equip a weapon or armor first before using ${item.name}.`);
+        return;
+      }
+
+      let chosen = candidates[0];
+      if (candidates.length > 1) {
+        const list = candidates.map((c, i) => `${i + 1}. ${c.name} (${c.slot})`).join('\n');
+        const answer = window.prompt(`Prepare which item for enchantment?\n\n${list}\n\nEnter a number (1-${candidates.length}):`, '1');
+        if (answer === null) return;
+        const idx = parseInt(answer, 10) - 1;
+        if (isNaN(idx) || !candidates[idx]) { setLastRoll('Invalid selection.'); return; }
+        chosen = candidates[idx];
+      }
+
       const newInv = [...state.inventory];
       newInv[index].qty -= 1;
       if (newInv[index].qty <= 0) newInv.splice(index, 1);
-      setState({ ...state, inventory: newInv, weaponEnchantments: { ...state.weaponEnchantments, [state.weapon]: { ...(state.weaponEnchantments[state.weapon] || {}), unlocked: true } } });
-      setLastRoll(`✦ ${item.name} used! ${state.weapon} is now ready for a permanent enchantment.`);
+
+      if (chosen.slot === 'weapon') {
+        setState({
+          ...state, inventory: newInv,
+          weaponEnchantments: { ...state.weaponEnchantments, [chosen.name]: { ...(state.weaponEnchantments[chosen.name] || {}), unlocked: true } },
+        });
+      } else {
+        setState({
+          ...state, inventory: newInv,
+          armorEnchantments: { ...ae, [chosen.name]: { ...(ae[chosen.name] || {}), unlocked: true, slot: chosen.slot } },
+        });
+      }
+      setLastRoll(`✦ ${item.name} used! ${chosen.name} is now ready for a permanent enchantment.`);
       return;
     }
 
@@ -1213,30 +1283,49 @@ export default function App() {
   const startCraft = (recipe: any) => {
     let canCraft = true;
     for (const ing of recipe.ingredients) {
-      const total = state.inventory.filter(invItem => (invItem.itemKey || invItem.name.toLowerCase().replace(/\s+/g, '_')) === ing.key || invItem.name.toLowerCase() === ing.name.toLowerCase()).reduce((sum, invItem) => sum + invItem.qty, 0);
+      const total = state.inventory.filter(invItem =>
+        (invItem.itemKey || invItem.name.toLowerCase().replace(/\s+/g, '_')) === ing.key
+        || invItem.name.toLowerCase() === ing.name.toLowerCase()
+      ).reduce((sum, invItem) => sum + invItem.qty, 0);
       if (total < ing.qty) { canCraft = false; break; }
     }
     if (!canCraft) return alert("Missing ingredients!");
 
-    if (state.charClass === 'Artificer') {
+    // Instant craft (no puzzle) for:
+    //   • Artificers (all recipes)
+    //   • Everyone for basic recipes: Torch, Wooden Shield
+    //   • Mages for Alchemia (potion) recipes
+    const isInstantCraft =
+      state.charClass === 'Artificer'
+      || ALWAYS_INSTANT_CRAFT_KEYS.includes(recipe.key)
+      || (state.charClass === 'Mage' && ALCHEMIA_RECIPE_KEYS.includes(recipe.key));
+
+    if (isInstantCraft) {
       let tempInv = JSON.parse(JSON.stringify(state.inventory));
       for (const ing of recipe.ingredients) {
         let needed = ing.qty;
         for (let i = 0; i < tempInv.length; i++) {
           const invKey = tempInv[i].itemKey || tempInv[i].name.toLowerCase().replace(/\s+/g, '_');
           if (invKey === ing.key || tempInv[i].name.toLowerCase() === ing.name.toLowerCase()) {
-            const deduct = Math.min(needed, tempInv[i].qty); tempInv[i].qty -= deduct; needed -= deduct; if (needed <= 0) break;
+            const deduct = Math.min(needed, tempInv[i].qty);
+            tempInv[i].qty -= deduct;
+            needed -= deduct;
+            if (needed <= 0) break;
           }
         }
       }
       tempInv = tempInv.filter((item: any) => item.qty > 0);
-      const { newInv: finalInv, remaining } = addItemToInventory({ name: recipe.name, qty: 1, key: recipe.key, category: recipe.category, note: recipe.note }, tempInv);
+      const { newInv: finalInv, remaining } = addItemToInventory(
+        { name: recipe.name, qty: 1, key: recipe.key, category: recipe.category, note: recipe.note },
+        tempInv
+      );
       if (remaining > 0) alert("Inventory full! Crafted item lost.");
       else setLastRoll(`Crafted 1x ${recipe.name}!`);
       setState({ ...state, inventory: finalInv });
       return;
     }
 
+    // Otherwise: puzzle flow
     setCraftingRecipe(recipe);
     if (recipe.isSimple) {
       setPuzzleType('norinori');
@@ -1247,7 +1336,9 @@ export default function App() {
       const newGrid = generateKurodoko(6);
       setPuzzleGrid(newGrid.map(row => row.map(cell => ({ ...cell, isBlack: false }))));
     }
-    setShowPuzzle(true); setPuzzleError(''); setShowHelp(false);
+    setShowPuzzle(true);
+    setPuzzleError('');
+    setShowHelp(false);
   };
 
   const checkPuzzle = () => {
@@ -1841,6 +1932,70 @@ export default function App() {
                   )}
                 </div>
               )}
+              {(() => {
+                const ae = state.armorEnchantments || {};
+                const armorPieces = [
+                  { slot: 'head' as const, label: 'Head', equipped: state.head },
+                  { slot: 'body' as const, label: 'Body', equipped: state.body },
+                  { slot: 'shield' as const, label: 'Shield', equipped: state.shield },
+                ];
+                const prepared = armorPieces.filter(p => p.equipped && p.equipped !== 'None' && ae[p.equipped]?.unlocked);
+                if (prepared.length === 0) return null;
+                return (
+                  <div className="mt-2 pt-2 border-t-2 border-black">
+                    <h3 className="text-xs font-bold mb-1 uppercase">✦ Armor Enchantments</h3>
+                    {prepared.map(({ slot, label, equipped }) => {
+                      const data = ae[equipped];
+                      const currentEnch = data?.enchantment ? ARMOR_ENCHANTMENTS.find(e => e.key === data.enchantment) : null;
+                      // Pre-filter by slot — this is the "skip non-applicable" rule.
+                      const available = ARMOR_ENCHANTMENTS.filter(e => e.slots.includes(slot));
+                      return (
+                        <div key={slot} className="mb-2 last:mb-0">
+                          <p className="text-[10px] text-black mb-1">
+                            <span className="font-bold">{label}:</span> {equipped} (random, permanent)
+                          </p>
+                          {currentEnch ? (
+                            <div className="mb-1 bg-yellow-50 border-2 border-black p-1.5">
+                              <p className="text-[10px] leading-snug">✦ <span className="font-bold">{currentEnch.name}</span> — {currentEnch.desc}</p>
+                            </div>
+                          ) : (
+                            <>
+                              <p className="text-[10px] text-gray-600 mb-1 italic">
+                                Prepared — enchantment is random from {available.length} possible option{available.length === 1 ? '' : 's'} for {label.toLowerCase()} armor.
+                              </p>
+                              <div className="flex flex-wrap gap-1 mb-1">
+                                {available.map(en => (
+                                  <span key={en.key} title={en.desc} className="text-[9px] bg-gray-100 border-2 border-dashed border-gray-500 text-gray-700 px-1.5 py-0.5">
+                                    ? {en.name}
+                                  </span>
+                                ))}
+                              </div>
+                              <button onClick={() => {
+                                const rolled = available[Math.floor(Math.random() * available.length)];
+                                if (!rolled) return;
+                                setState(prev => ({
+                                  ...prev,
+                                  armorEnchantments: {
+                                    ...(prev.armorEnchantments || {}),
+                                    [equipped]: {
+                                      ...(prev.armorEnchantments?.[equipped] || { unlocked: true, slot }),
+                                      enchantment: rolled.key,
+                                      slot,
+                                    },
+                                  },
+                                }));
+                                setLastRoll(`✦ ${equipped} rolled: ${rolled.name}!\n${rolled.desc}`);
+                              }} className="text-[10px] bg-yellow-200 hover:bg-yellow-300 border-2 border-black text-black font-bold px-2 py-1 shadow-[1px_1px_0_0_black] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none">
+                                🎲 Enchant (Random)
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="bg-white border-2 border-black p-2 flex justify-between items-center shadow-[3px_3px_0_0_black]">
@@ -1869,7 +2024,32 @@ export default function App() {
                   <p className="font-bold">Weapon Enchantment:</p>
                   <p className="ml-2">✦ <span className="font-bold">{currentEnchantmentData.name}</span>: {currentEnchantmentData.desc}</p>
                 </div>
-              )}
+              )}               
+              {(() => {
+                const ae = state.armorEnchantments || {};
+                const enchants: { slot: string; piece: string; ench: any }[] = [];
+                const slots: { slot: 'head' | 'body' | 'shield'; label: string }[] = [
+                  { slot: 'head', label: 'Head' },
+                  { slot: 'body', label: 'Body' },
+                  { slot: 'shield', label: 'Shield' },
+                ];
+                for (const { slot, label } of slots) {
+                  const name = (state as any)[slot];
+                  if (name && name !== 'None' && ae[name]?.enchantment) {
+                    const ench = ARMOR_ENCHANTMENTS.find(e => e.key === ae[name].enchantment);
+                    if (ench) enchants.push({ slot: label, piece: name, ench });
+                  }
+                }
+                if (enchants.length === 0) return null;
+                return (
+                  <div className="pt-1">
+                    <p className="font-bold">Armor Enchantments:</p>
+                    {enchants.map((e, i) => (
+                      <p key={i} className="ml-2">✦ <span className="font-bold">{e.slot} ({e.piece}) — {e.ench.name}:</span> {e.ench.desc}</p>
+                    ))}
+                  </div>
+                );
+              })()}
               {(() => {
                 const accData = ITEM_DATABASE.find(i => i.name === state.accessory);
                 return accData?.note ? <p><span className="font-bold">Accessory:</span> {accData.note}</p> : null;
